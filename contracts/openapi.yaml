@@ -1,0 +1,443 @@
+openapi: 3.1.0
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+info:
+  title: DEN Mail Dispatcher API
+  version: 1.0.0
+  summary: Self-hosted OSS Newsletter SMTP/MTA, DNS Readiness (SPF/DKIM/DMARC/PTR), Warmup Queue & VERP Bounce Engine for DEN (NEWS-10 / DEC-8).
+  description: >
+    Contract-first OpenAPI 3.1 specification (Draft 2020-12, type arrays without nullable keywords).
+    Aligned with daily-ev-news-agent SelfHostedOssEmailDispatcherAdapter (/api/v1/send and signed
+    bounce webhook forwarding). Keeps dryRun=true and LIVE_SMTP_DISPATCH_ENABLED=false fail-closed.
+servers:
+  - url: http://127.0.0.1:8025
+    description: Local OSS den-mail-dispatcher MTA API
+tags:
+  - name: Health
+  - name: DnsReadiness
+  - name: Dispatch
+  - name: Bounces
+  - name: Outbox
+components:
+  securitySchemes:
+    BearerDpopOrInternalAdmin:
+      type: http
+      scheme: bearer
+      description: Bearer internal operator/service token with mail:dispatch or mail:read scope.
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+    TraceparentHeader:
+      name: traceparent
+      in: header
+      required: false
+      schema:
+        type: string
+        pattern: "^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$"
+    BatchIdParam:
+      name: batchId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 6
+        maxLength: 128
+  schemas:
+    AttributionItem:
+      type: object
+      additionalProperties: false
+      required: [citationId, sourceName, canonicalUrl]
+      properties:
+        citationId:
+          type: string
+        sourceName:
+          type: string
+        canonicalUrl:
+          type: string
+    SendBatchRequest:
+      type: object
+      additionalProperties: false
+      required: [from, recipients, subject, markdown, text, headers, attributions, mandateId]
+      properties:
+        from:
+          type: string
+          minLength: 5
+        recipients:
+          type: array
+          minItems: 1
+          maxItems: 500
+          items:
+            type: string
+        subject:
+          type: string
+          minLength: 3
+          maxLength: 240
+        markdown:
+          type: string
+          minLength: 1
+        text:
+          type: string
+          minLength: 1
+        headers:
+          type: object
+          additionalProperties: true
+          required: [List-Unsubscribe, List-Unsubscribe-Post]
+          properties:
+            List-Unsubscribe:
+              type: string
+            List-Unsubscribe-Post:
+              type: string
+              const: List-Unsubscribe=One-Click
+        attributions:
+          type: array
+          items:
+            $ref: "#/components/schemas/AttributionItem"
+        mandateId:
+          type: string
+          minLength: 2
+          maxLength: 128
+        dryRun:
+          type: boolean
+          default: true
+    BatchDispatchView:
+      type: object
+      additionalProperties: false
+      required:
+        - batchId
+        - id
+        - sender
+        - senderDomain
+        - subject
+        - recipientCount
+        - deliveredCount
+        - suppressedSkippedCount
+        - dryRun
+        - liveSmtpEnabled
+        - dkimSigned
+        - verpReturnPath
+        - warmupRemainingToday
+        - mandateId
+        - createdAt
+        - idempotentReplay
+      properties:
+        batchId:
+          type: string
+        id:
+          type: string
+        sender:
+          type: string
+        senderDomain:
+          type: string
+        subject:
+          type: string
+        recipientCount:
+          type: integer
+        deliveredCount:
+          type: integer
+        suppressedSkippedCount:
+          type: integer
+        dryRun:
+          type: boolean
+        liveSmtpEnabled:
+          type: boolean
+        dkimSigned:
+          type: boolean
+        verpReturnPath:
+          type: string
+        warmupRemainingToday:
+          type: integer
+        mandateId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        idempotentReplay:
+          type: boolean
+    BounceEventType:
+      type: string
+      enum: [hard_bounce, soft_bounce, complaint]
+    IngestBounceRequest:
+      type: object
+      additionalProperties: false
+      required: [eventType, providerEventId]
+      properties:
+        eventType:
+          $ref: "#/components/schemas/BounceEventType"
+        email:
+          type: ["string", "null"]
+        verpAddress:
+          type: ["string", "null"]
+        providerEventId:
+          type: string
+          minLength: 2
+          maxLength: 128
+        reason:
+          type: ["string", "null"]
+    BounceIngestView:
+      type: object
+      additionalProperties: false
+      required: [bounceId, eventType, email, suppressed, webhookDispatched, receivedAt, idempotentReplay]
+      properties:
+        bounceId:
+          type: string
+        eventType:
+          $ref: "#/components/schemas/BounceEventType"
+        email:
+          type: string
+        suppressed:
+          type: boolean
+        webhookDispatched:
+          type: boolean
+        receivedAt:
+          type: string
+          format: date-time
+        idempotentReplay:
+          type: boolean
+    DnsReadinessView:
+      type: object
+      additionalProperties: false
+      required: [domain, ready, spfValid, dkimValid, dmarcValid, ptrValid, missingRecords, liveSmtpEnabled]
+      properties:
+        domain:
+          type: string
+        ready:
+          type: boolean
+        spfValid:
+          type: boolean
+        dkimValid:
+          type: boolean
+        dmarcValid:
+          type: boolean
+        ptrValid:
+          type: boolean
+        missingRecords:
+          type: array
+          items:
+            type: string
+        liveSmtpEnabled:
+          type: boolean
+    OutboxEventView:
+      type: object
+      additionalProperties: false
+      required: [ce_id, ce_type, ce_specversion, ce_source, ce_time, traceparent, mandateid, payload]
+      properties:
+        ce_id:
+          type: string
+        ce_type:
+          type: string
+        ce_specversion:
+          type: string
+        ce_source:
+          type: string
+        ce_time:
+          type: string
+        traceparent:
+          type: string
+        mandateid:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+    ProblemDetails:
+      type: object
+      additionalProperties: false
+      required: [type, title, status, detail, code]
+      properties:
+        type:
+          type: string
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
+security:
+  - BearerDpopOrInternalAdmin: []
+paths:
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: Service health
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, liveSmtpEnabled, dryRunDefault]
+                properties:
+                  status:
+                    type: string
+                  liveSmtpEnabled:
+                    type: boolean
+                  dryRunDefault:
+                    type: boolean
+  /api/v1/dns/readiness:
+    get:
+      tags: [DnsReadiness]
+      operationId: checkDnsReadiness
+      parameters:
+        - name: domain
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SPF/DKIM/DMARC/PTR domain readiness status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DnsReadinessView"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+  /api/v1/send:
+    post:
+      tags: [Dispatch]
+      operationId: sendBatch
+      summary: Dispatch a newsletter batch (dryRun=true & LIVE_SMTP_DISPATCH_ENABLED=false fail-closed).
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SendBatchRequest"
+      responses:
+        "201":
+          description: Batch dispatched or queued in dry-run
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchDispatchView"
+        "200":
+          description: Idempotent replay of previous batch
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchDispatchView"
+        "400":
+          description: Invalid payload or missing Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: SMTP_LIVE_SEND_DISABLED or insufficient scope
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Idempotency-Key conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: DNS readiness failed (SPF/DKIM/DMARC/PTR), missing List-Unsubscribe-Post One-Click, or warmup quota exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+  /api/v1/bounces:
+    post:
+      tags: [Bounces]
+      operationId: ingestBounce
+      summary: Ingest VERP or webhook bounce/complaint, suppress recipient, and push signed webhook to daily-ev-news-agent.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/TraceparentHeader"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IngestBounceRequest"
+      responses:
+        "201":
+          description: Bounce/complaint processed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BounceIngestView"
+        "200":
+          description: Idempotent replay
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BounceIngestView"
+        "409":
+          description: Idempotency-Key conflict
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+  /api/v1/batches/{batchId}:
+    get:
+      tags: [Dispatch]
+      operationId: getBatch
+      parameters:
+        - $ref: "#/components/parameters/BatchIdParam"
+      responses:
+        "200":
+          description: Batch status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BatchDispatchView"
+        "404":
+          description: Batch not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+  /api/v1/suppressions:
+    get:
+      tags: [Bounces]
+      operationId: listSuppressions
+      responses:
+        "200":
+          description: Suppressed email addresses (hashed/masked or operational summary)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+  /api/v1/outbox/events:
+    get:
+      tags: [Outbox]
+      operationId: listOutboxEvents
+      responses:
+        "200":
+          description: CloudEvents v1.0 outbox events
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/OutboxEventView"

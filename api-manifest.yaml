@@ -1,0 +1,39 @@
+apiVersion: apisouq.internal/v1alpha1
+kind: ApiServiceManifest
+metadata:
+  serviceId: den-mail-dispatcher
+  card: DEN-67
+  decision: DEC-8
+  owner: daily-ev-news-agent
+  domain: newsletter-smtp-mta-delivery
+  contractFirst: true
+  registeredExternally: false
+  registrationHoldReason: Held in-repo only during DEN-67 delivery (zero external push to COPUR/Api-Souq-Plus).
+spec:
+  contracts:
+    openapi:
+      path: contracts/openapi.yaml
+      version: "3.1.0"
+      jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+    asyncapi:
+      path: contracts/asyncapi.yaml
+      version: "3.0.0"
+      channels:
+        - den.newsletter.edition.dispatched.v1
+        - den.newsletter.bounce.received.v1
+  guardrails:
+    dryRunDefault: true
+    liveSmtpDispatchEnabledDefault: false
+    paidSaasAllowed: false
+    requireListUnsubscribeOneClick: true
+    requireDnsReadinessBeforeLiveSend: [SPF, DKIM, DMARC, PTR]
+    idempotencyWindowHours: 24
+    cloudEventsSpecVersion: "1.0"
+    requiredCloudEventsHeaders:
+      - ce_id
+      - ce_type
+      - ce_specversion
+      - ce_source
+      - ce_time
+      - traceparent
+      - mandateid

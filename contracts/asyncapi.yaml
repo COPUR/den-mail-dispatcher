@@ -1,0 +1,153 @@
+asyncapi: 3.0.0
+info:
+  title: DEN Mail Dispatcher - SMTP/MTA & VERP Bounce Events
+  version: 1.0.0
+  description: >
+    Transactional outbox event contracts for DEN-67 (NEWS-10 / DEC-8). Emits CloudEvents 1.0
+    headers with valid non-zero W3C traceparent and strict additionalProperties=false payloads.
+defaultContentType: application/json
+servers:
+  kafkaLocal:
+    host: 127.0.0.1:9092
+    protocol: kafka
+    description: Local KRaft Kafka broker fed by den-mail-dispatcher transactional outbox
+components:
+  messages:
+    CloudEventHeaders:
+      type: object
+      additionalProperties: false
+      required:
+        - ce_id
+        - ce_type
+        - ce_specversion
+        - ce_source
+        - ce_time
+        - traceparent
+        - mandateid
+      properties:
+        ce_id:
+          type: string
+        ce_type:
+          type: string
+          enum:
+            - den.newsletter.edition.dispatched.v1
+            - den.newsletter.bounce.received.v1
+        ce_specversion:
+          type: string
+          const: "1.0"
+        ce_source:
+          type: string
+          const: /daily-ev-news-agent/den-mail-dispatcher
+        ce_time:
+          type: string
+          format: date-time
+        traceparent:
+          type: string
+          pattern: "^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$"
+        mandateid:
+          type: string
+    NewsletterEditionDispatched:
+      name: NewsletterEditionDispatched
+      contentType: application/json
+      headers:
+        $ref: "#/components/messages/CloudEventHeaders"
+      payload:
+        type: object
+        additionalProperties: false
+        required:
+          - batchId
+          - senderDomain
+          - subject
+          - recipientCount
+          - deliveredCount
+          - suppressedSkippedCount
+          - dryRun
+          - liveSmtpEnabled
+          - dkimSigned
+          - listUnsubscribeOneClick
+          - mandateId
+          - dispatchedAt
+        properties:
+          batchId:
+            type: string
+          senderDomain:
+            type: string
+          subject:
+            type: string
+          recipientCount:
+            type: integer
+          deliveredCount:
+            type: integer
+          suppressedSkippedCount:
+            type: integer
+          dryRun:
+            type: boolean
+          liveSmtpEnabled:
+            type: boolean
+          dkimSigned:
+            type: boolean
+          listUnsubscribeOneClick:
+            type: boolean
+            const: true
+          mandateId:
+            type: string
+          dispatchedAt:
+            type: string
+            format: date-time
+    NewsletterBounceReceived:
+      name: NewsletterBounceReceived
+      contentType: application/json
+      headers:
+        $ref: "#/components/messages/CloudEventHeaders"
+      payload:
+        type: object
+        additionalProperties: false
+        required:
+          - bounceId
+          - eventType
+          - emailHash
+          - suppressed
+          - providerEventId
+          - webhookDispatched
+          - receivedAt
+        properties:
+          bounceId:
+            type: string
+          eventType:
+            type: string
+            enum: [hard_bounce, soft_bounce, complaint]
+          emailHash:
+            type: string
+          suppressed:
+            type: boolean
+          providerEventId:
+            type: string
+          webhookDispatched:
+            type: boolean
+          receivedAt:
+            type: string
+            format: date-time
+channels:
+  newsletterEditionDispatched:
+    address: den.newsletter.edition.dispatched.v1
+    messages:
+      NewsletterEditionDispatched:
+        $ref: "#/components/messages/NewsletterEditionDispatched"
+  newsletterBounceReceived:
+    address: den.newsletter.bounce.received.v1
+    messages:
+      NewsletterBounceReceived:
+        $ref: "#/components/messages/NewsletterBounceReceived"
+operations:
+  publishNewsletterEditionDispatched:
+    action: send
+    channel:
+      $ref: "#/channels/newsletterEditionDispatched"
+    messages:
+      - $ref: "#/channels/newsletterEditionDispatched/messages/NewsletterEditionDispatched"
+  publishNewsletterBounceReceived:
+    action: send
+    channel:
+      $ref: "#/channels/newsletterBounceReceived"
+    messages:
+      - $ref: "#/channels/newsletterBounceReceived/messages/NewsletterBounceReceived"
