@@ -1,0 +1,32 @@
+# Python environments & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Governance baseline ignores (required by check-no-build-artifacts.sh)
+*.class
+**/bin/main/
+node_modules/
+
+# Local SQLite DB & runtime state (NEVER commit DB/secrets)
+*.db
+*.sqlite3
+work/
+out/
+artifacts/
+
+# OS & editor files
+.DS_Store
+.env
+.env.*
+!.env.example
