@@ -115,12 +115,13 @@ def test_health_fail_closed_auth_and_x_den_scopes_ignored(tmp_path: Path, monkey
     monkeypatch.delenv("DEN_MAIL_OPERATOR_TOKEN", raising=False)
     monkeypatch.delenv("DEN_MAIL_API_TOKENS_JSON", raising=False)
     monkeypatch.delenv("DEN_MAIL_BOUNCE_WEBHOOK_HMAC_SECRET", raising=False)
+    unconfigured_uow = SqliteDispatchUnitOfWork(tmp_path / "unconfigured.sqlite3")
     unconfigured_svc = MailDispatchService(
         dns=_FakeDns(),
         dkim=RsaSha256DkimSignerAdapter(allow_ephemeral_dev_key=True),
         smtp=_FakeSmtp(),
         webhook=_FakeWebhook(),
-        uow=SqliteDispatchUnitOfWork(tmp_path / "unconfigured.sqlite3"),
+        uow=unconfigured_uow,
         clock=SystemClock(),
     )
     unconfigured_client = TestClient(create_app(unconfigured_svc))
@@ -136,6 +137,16 @@ def test_health_fail_closed_auth_and_x_den_scopes_ignored(tmp_path: Path, monkey
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {"status": "ok", "liveSmtpEnabled": False, "dryRunDefault": True, "dbReady": True}
+
+    unconfigured_uow._conn.close()
+    degraded = unconfigured_client.get("/health")
+    assert degraded.status_code == 503
+    assert degraded.json() == {
+        "status": "degraded",
+        "liveSmtpEnabled": False,
+        "dryRunDefault": True,
+        "dbReady": False,
+    }
 
     assert client.get("/api/v1/dns/readiness?domain=evnews.local").status_code == 401
     assert (

@@ -435,8 +435,10 @@ def create_app(
         return validate_idempotency_key_value(raw)
 
     @app.get("/health", response_model=HealthHttpView)
-    def get_health() -> HealthHttpView:
+    def get_health(response: Response) -> HealthHttpView:
         db_ok = mail_service.is_healthy()
+        if not db_ok:
+            response.status_code = 503
         return HealthHttpView(
             status="ok" if db_ok else "degraded",
             liveSmtpEnabled=mail_service.live_smtp_enabled,
