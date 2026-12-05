@@ -13,6 +13,7 @@ from .models import (
     FailedDispatchRecord,
     IdempotencyRecord,
     OutboxEvent,
+    SuppressionEntry,
 )
 
 
@@ -25,6 +26,10 @@ class DnsVerifierPort(Protocol):
 
 
 class DkimSignerPort(Protocol):
+    def is_configured(self) -> bool: ...
+
+    def sign_message(self, *, sender_domain: str, raw_message_bytes: bytes) -> str: ...
+
     def sign_headers(self, *, sender_domain: str, subject: str, body_hash: str) -> str: ...
 
 
@@ -42,6 +47,7 @@ class SmtpTransportPort(Protocol):
         list_unsubscribe_post: str,
         dkim_signature: str,
         min_interval_seconds: int,
+        dkim_signer: DkimSignerPort | None = None,
     ) -> int: ...
 
 
@@ -58,13 +64,15 @@ class WebhookNotifierPort(Protocol):
 
 
 class DispatchUnitOfWorkPort(Protocol):
+    def is_healthy(self) -> bool: ...
+
     def get_batch(self, batch_id: str) -> BatchDispatchResult | None: ...
 
     def find_idempotency(self, scope: str, key: str) -> IdempotencyRecord | None: ...
 
     def filter_suppressed(self, emails: tuple[str, ...]) -> tuple[tuple[str, ...], int]: ...
 
-    def list_suppressions(self) -> list[dict[str, str]]: ...
+    def list_suppressions(self) -> list[SuppressionEntry]: ...
 
     def get_warmup_used(self, day_utc: str) -> int: ...
 
@@ -85,6 +93,14 @@ class DispatchUnitOfWorkPort(Protocol):
         suppress_email: bool,
         reason: str | None,
         outbox_event: OutboxEvent,
+        idempotency_record: IdempotencyRecord,
+    ) -> None: ...
+
+    def update_bounce_webhook_status(
+        self,
+        *,
+        ce_id: str,
+        outbox_payload: dict[str, object],
         idempotency_record: IdempotencyRecord,
     ) -> None: ...
 

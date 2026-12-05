@@ -1,6 +1,9 @@
 """FastAPI HTTP adapter exposing DEN-67 SMTP/MTA dispatch, DNS readiness, VERP bounce & outbox APIs."""
 
+from collections.abc import Iterable
+import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -20,8 +23,10 @@ from den_mail_dispatcher.domain import (
     IngestBounceCommand,
     MailDomainError,
     SendBatchCommand,
+    SuppressionEntry,
     ValidationDomainError,
     WarmupPolicy,
+    validate_idempotency_key_value,
 )
 from den_mail_dispatcher.infrastructure.dns import DnspythonVerifierAdapter
 from den_mail_dispatcher.infrastructure.persistence import SqliteDispatchUnitOfWork, SystemClock
@@ -31,14 +36,68 @@ from den_mail_dispatcher.infrastructure.smtp import (
     RsaSha256DkimSignerAdapter,
 )
 
-DEFAULT_SCOPES = frozenset({"mail:dispatch", "mail:read", "mail:bounce"})
-
 
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _load_dkim_private_key_pem() -> str:
+    inline = os.getenv("DEN_MAIL_DKIM_PRIVATE_KEY_PEM", "").strip()
+    if inline:
+        return inline.replace("\\n", "\n")
+    key_file = os.getenv("DEN_MAIL_DKIM_PRIVATE_KEY_FILE", "").strip()
+    if key_file:
+        path = Path(key_file).expanduser()
+        if path.is_file():
+            return path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def _parse_scope_collection(raw: Iterable[str] | str) -> frozenset[str]:
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()
+    else:
+        parts = [str(item).strip() for item in raw]
+    return frozenset(part.strip() for part in parts if part and part.strip())
+
+
+def _load_token_registry(
+    *,
+    operator_token: str | None,
+    operator_scopes: Iterable[str] | None,
+    api_tokens: dict[str, Iterable[str]] | None,
+) -> dict[str, frozenset[str]]:
+    registry: dict[str, frozenset[str]] = {}
+    if api_tokens is not None:
+        for tok, scopes in api_tokens.items():
+            cleaned = tok.strip()
+            if cleaned:
+                registry[cleaned] = _parse_scope_collection(scopes)
+    else:
+        raw_json = os.getenv("DEN_MAIL_API_TOKENS_JSON", "").strip()
+        if raw_json:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                for tok, entry in parsed.items():
+                    cleaned = str(tok).strip()
+                    if not cleaned:
+                        continue
+                    if isinstance(entry, dict):
+                        registry[cleaned] = _parse_scope_collection(entry.get("scopes", []))
+                    elif isinstance(entry, list):
+                        registry[cleaned] = _parse_scope_collection(entry)
+
+    op_tok = operator_token.strip() if operator_token is not None else os.getenv("DEN_MAIL_OPERATOR_TOKEN", "").strip()
+    if op_tok:
+        if operator_scopes is not None:
+            registry[op_tok] = _parse_scope_collection(operator_scopes)
+        else:
+            env_scopes = os.getenv("DEN_MAIL_OPERATOR_SCOPES", "")
+            registry[op_tok] = _parse_scope_collection(env_scopes)
+    return registry
 
 
 def _build_default_service() -> MailDispatchService:
@@ -48,23 +107,28 @@ def _build_default_service() -> MailDispatchService:
     smtp_host = os.getenv("DEN_MAIL_SMTP_HOST", "127.0.0.1")
     smtp_port = int(os.getenv("DEN_MAIL_SMTP_PORT", "2525"))
     use_starttls = _env_bool("DEN_MAIL_SMTP_STARTTLS", True)
+    smtp_user = os.getenv("DEN_MAIL_SMTP_USER", "")
+    smtp_password = os.getenv("DEN_MAIL_SMTP_PASSWORD", "")
     live_smtp_enabled = _env_bool("LIVE_SMTP_DISPATCH_ENABLED", False)
-    dkim_secret = os.getenv("DEN_MAIL_DKIM_SECRET", "")
+    dkim_pem = _load_dkim_private_key_pem()
     webhook_url = os.getenv("DEN_AGENT_BOUNCE_WEBHOOK_URL", "")
     webhook_hmac = os.getenv("DEN_AGENT_WEBHOOK_HMAC_SECRET", "")
     agent_token = os.getenv("DEN_AGENT_OPERATOR_TOKEN", "")
     warmup_daily = int(os.getenv("DEN_MAIL_WARMUP_DAILY_LIMIT", "250"))
     warmup_batch = int(os.getenv("DEN_MAIL_WARMUP_BATCH_LIMIT", "100"))
     warmup_interval = int(os.getenv("DEN_MAIL_WARMUP_INTERVAL_SECONDS", "2"))
+    mx_ip = os.getenv("DEN_MAIL_MX_IP")
 
     return MailDispatchService(
-        dns=DnspythonVerifierAdapter(dkim_selector=dkim_selector),
-        dkim=RsaSha256DkimSignerAdapter(selector=dkim_selector, signing_secret=dkim_secret),
+        dns=DnspythonVerifierAdapter(dkim_selector=dkim_selector, mx_ip=mx_ip),
+        dkim=RsaSha256DkimSignerAdapter(selector=dkim_selector, private_key_pem=dkim_pem),
         smtp=OssSmtpTransportAdapter(
             host=smtp_host,
             port=smtp_port,
             use_starttls=use_starttls,
             bounce_domain=bounce_domain,
+            smtp_user=smtp_user,
+            smtp_password=smtp_password,
         ),
         webhook=HmacWebhookNotifierAdapter(
             webhook_url=webhook_url,
@@ -81,6 +145,15 @@ def _build_default_service() -> MailDispatchService:
         live_smtp_enabled=live_smtp_enabled,
         bounce_domain=bounce_domain,
     )
+
+
+class HealthHttpView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    liveSmtpEnabled: bool
+    dryRunDefault: bool
+    dbReady: bool
 
 
 class AttributionHttpItem(BaseModel):
@@ -181,6 +254,24 @@ class BounceIngestHttpView(BaseModel):
         )
 
 
+class SuppressionItemHttpView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    emailHash: str
+    maskedEmail: str
+    reason: str
+    suppressedAt: str
+
+    @classmethod
+    def from_domain(cls, entry: SuppressionEntry) -> "SuppressionItemHttpView":
+        return cls(
+            emailHash=entry.email_hash,
+            maskedEmail=entry.masked_email,
+            reason=entry.reason,
+            suppressedAt=entry.suppressed_at,
+        )
+
+
 class DnsReadinessHttpView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -229,17 +320,39 @@ def _header_lookup_ci(headers: dict[str, str], target: str) -> str:
     return ""
 
 
+def _authenticate_token(token: str, registry: dict[str, frozenset[str]]) -> frozenset[str] | None:
+    if not token or not registry:
+        return None
+    token_hash_key = f"sha256:{hashlib.sha256(token.encode('utf-8')).hexdigest()}"
+    matched_scopes: frozenset[str] | None = None
+    for registered_key, scopes in registry.items():
+        if registered_key.startswith("sha256:"):
+            if hmac.compare_digest(token_hash_key, registered_key):
+                matched_scopes = scopes
+        elif hmac.compare_digest(token, registered_key):
+            matched_scopes = scopes
+    return matched_scopes
+
+
 def create_app(
     service: MailDispatchService | None = None,
     *,
     operator_token: str | None = None,
+    operator_scopes: Iterable[str] | None = None,
+    api_tokens: dict[str, Iterable[str]] | None = None,
+    bounce_hmac_secret: str | None = None,
 ) -> FastAPI:
     mail_service = service or _build_default_service()
-    expected_token = (
-        operator_token
-        if operator_token is not None
-        else os.getenv("DEN_MAIL_OPERATOR_TOKEN", "den-local-mail-token")
+    token_registry = _load_token_registry(
+        operator_token=operator_token,
+        operator_scopes=operator_scopes,
+        api_tokens=api_tokens,
     )
+    inbound_bounce_secret = (
+        bounce_hmac_secret
+        if bounce_hmac_secret is not None
+        else os.getenv("DEN_MAIL_BOUNCE_WEBHOOK_HMAC_SECRET", "")
+    ).strip()
 
     app = FastAPI(
         title="DEN Mail Dispatcher API",
@@ -272,15 +385,9 @@ def create_app(
             if not auth_header.startswith("Bearer "):
                 raise MailDomainError("Missing or invalid Bearer token.", status_code=401, code="unauthorized")
             token = auth_header[7:].strip()
-            if not token or not hmac.compare_digest(token, expected_token):
-                raise MailDomainError("Invalid Bearer token.", status_code=401, code="unauthorized")
-
-            raw_scopes = request.headers.get("X-DEN-Scopes")
-            if raw_scopes is None or not raw_scopes.strip():
-                scopes = DEFAULT_SCOPES
-            else:
-                normalized = raw_scopes.replace(",", " ")
-                scopes = frozenset(part.strip() for part in normalized.split() if part.strip())
+            scopes = _authenticate_token(token, token_registry)
+            if scopes is None:
+                raise MailDomainError("Invalid or unconfigured Bearer token.", status_code=401, code="unauthorized")
             if required_scope not in scopes:
                 raise ChannelDisabledDomainError(
                     f"Missing required scope: {required_scope}.",
@@ -290,6 +397,34 @@ def create_app(
 
         return _checker
 
+    async def verify_bounce_hmac(request: Request) -> None:
+        if not inbound_bounce_secret:
+            raise MailDomainError(
+                "Inbound bounce webhook HMAC verification secret is not configured.",
+                status_code=401,
+                code="webhook_secret_unconfigured",
+            )
+        sig_header = request.headers.get("X-DEN-Webhook-Signature", "").strip()
+        if not sig_header.startswith("sha256="):
+            raise MailDomainError(
+                "Missing or malformed X-DEN-Webhook-Signature header.",
+                status_code=401,
+                code="invalid_webhook_signature",
+            )
+        raw_body = await request.body()
+        expected = hmac.new(
+            inbound_bounce_secret.encode("utf-8"),
+            raw_body,
+            hashlib.sha256,
+        ).hexdigest()
+        supplied = sig_header[7:].strip().lower()
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise MailDomainError(
+                "Invalid X-DEN-Webhook-Signature HMAC digest.",
+                status_code=401,
+                code="invalid_webhook_signature",
+            )
+
     def require_idempotency_key(request: Request) -> str:
         raw = request.headers.get("Idempotency-Key", "").strip()
         if not raw:
@@ -297,15 +432,17 @@ def create_app(
                 "Idempotency-Key header is required.",
                 code="idempotency_key_missing",
             )
-        return raw
+        return validate_idempotency_key_value(raw)
 
-    @app.get("/health")
-    def get_health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "liveSmtpEnabled": mail_service.live_smtp_enabled,
-            "dryRunDefault": True,
-        }
+    @app.get("/health", response_model=HealthHttpView)
+    def get_health() -> HealthHttpView:
+        db_ok = mail_service.is_healthy()
+        return HealthHttpView(
+            status="ok" if db_ok else "degraded",
+            liveSmtpEnabled=mail_service.live_smtp_enabled,
+            dryRunDefault=True,
+            dbReady=db_ok,
+        )
 
     @app.get("/api/v1/dns/readiness", response_model=DnsReadinessHttpView)
     def check_dns_readiness(
@@ -361,11 +498,12 @@ def create_app(
         return BatchDispatchHttpView.from_domain(result)
 
     @app.post("/api/v1/bounces", response_model=BounceIngestHttpView)
-    def ingest_bounce(
-        payload: IngestBounceHttpRequest,
+    async def ingest_bounce(
         request: Request,
         response: Response,
+        payload: IngestBounceHttpRequest,
         _scopes: frozenset[str] = Depends(require_scope("mail:bounce")),
+        _hmac_ok: None = Depends(verify_bounce_hmac),
     ) -> BounceIngestHttpView:
         idem_key = require_idempotency_key(request)
         traceparent = request.headers.get("traceparent")
@@ -389,11 +527,11 @@ def create_app(
     ) -> BatchDispatchHttpView:
         return BatchDispatchHttpView.from_domain(mail_service.get_batch(batch_id))
 
-    @app.get("/api/v1/suppressions")
+    @app.get("/api/v1/suppressions", response_model=list[SuppressionItemHttpView])
     def list_suppressions(
         _scopes: frozenset[str] = Depends(require_scope("mail:read")),
-    ) -> list[dict[str, str]]:
-        return mail_service.list_suppressions()
+    ) -> list[SuppressionItemHttpView]:
+        return [SuppressionItemHttpView.from_domain(item) for item in mail_service.list_suppressions()]
 
     @app.get("/api/v1/outbox/events", response_model=list[OutboxEventHttpView])
     def list_outbox_events(

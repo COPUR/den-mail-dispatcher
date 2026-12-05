@@ -17,10 +17,10 @@ SQLite (`SqliteDispatchUnitOfWork`) persists all transactional dispatch state wi
 
 | Table | Purpose | Key Invariants |
 |---|---|---|
-| `batches` | Sent & dry-run dispatch metadata (`batch_id`, `mandate_id`, `verp_return_path`, `dkim_signed`) | Single immutable row per batch |
-| `suppressions` | Normalized recipient suppression list (`hard_bounce`, `complaint`) | Auto-skipped in subsequent sends |
+| `dispatch_batches` | Sent & dry-run dispatch metadata (`batch_id`, `mandate_id`, `verp_return_path`, `dkim_signed`) | Single immutable row per batch |
+| `suppressions` | Normalized recipient suppression list (`hard_bounce`, `complaint`) | Auto-skipped in subsequent sends; API exposes `emailHash` + `maskedEmail` only |
 | `warmup_usage` | Daily UTC recipient dispatch counters | Enforces `WarmupPolicy.daily_limit` and `max_batch_size` |
-| `idempotency_records` | Scoped 24h `Idempotency-Key` SHA-256 request hashes & serialized responses | Same key+payload -> replay (`200`), payload mismatch -> `409` |
+| `idempotency_receipts` | Scoped 24h `Idempotency-Key` SHA-256 request hashes & serialized responses | Same key+payload -> replay (`200`), payload mismatch -> `409` |
 | `failed_dispatches` | Persistent audit log for blocked `403`/`422`/SMTP delivery errors | Zero silent failures |
 | `outbox_events` | Transactional CloudEvents `1.0` outbox (`den.newsletter.edition.dispatched.v1`, `den.newsletter.bounce.received.v1`) | Non-zero W3C `traceparent` + `mandateid` |
 
@@ -37,10 +37,10 @@ Hexagonal (Ports & Adapters) layout with zero infrastructure/framework imports i
 
 ## 4. Technology Architecture
 
-- **Runtime:** Python `3.13` (`python:3.13.18-slim-bookworm` digest-pinned base image), FastAPI, Uvicorn, Pydantic v2, `dnspython`, `httpx`, stdlib `smtplib` (`STARTTLS`), `sqlite3` (WAL mode).
+- **Runtime:** Python `3.13` (`python:3.13.18-slim-bookworm` digest-pinned base image), FastAPI, Uvicorn, Pydantic v2, `dnspython`, `cryptography` (RFC 6376 RSA-SHA256 DKIM), `httpx`, stdlib `smtplib` (`STARTTLS`), `sqlite3` (WAL mode + `busy_timeout=5000`).
 - **Security & Operability:**
   - Non-root container user (`den`), hash-locked production dependencies (`requirements.lock` installed with `pip --require-hashes`), zero `:latest` image tags.
-  - Bearer token authentication + explicit `X-DEN-Scopes` RBAC checks (`401`/`403`) and RFC 9457 `application/problem+json` error responses.
+  - Fail-closed Bearer token authentication bound to server-side scope registry (`DEN_MAIL_API_TOKENS_JSON` / `DEN_MAIL_OPERATOR_TOKEN` + `DEN_MAIL_OPERATOR_SCOPES`), HMAC-SHA256 verification on inbound `/api/v1/bounces` (`DEN_MAIL_BOUNCE_WEBHOOK_HMAC_SECRET`), CRLF injection guards, and RFC 9457 `application/problem+json` error responses.
   - GitHub Actions CI pinned to exact 40-char SHAs with `permissions: contents: read`, `ruff`, domain import boundary AST gate, `pytest` (`>=85%` coverage gate), and SHA-256 verified `gitleaks`.
 - **Cost:** `$0` third-party MTA SaaS spend (self-hosted OSS SMTP + `dnspython` + SQLite).
 

@@ -13,12 +13,49 @@ from typing import Any
 from .exceptions import SemanticValidationDomainError, ValidationDomainError
 
 IDEMPOTENCY_TTL_HOURS = 24
+IDEMPOTENCY_KEY_MIN_LEN = 8
+IDEMPOTENCY_KEY_MAX_LEN = 128
+MAX_RECIPIENTS = 500
+MIN_SUBJECT_LEN = 3
+MAX_SUBJECT_LEN = 240
+MIN_MANDATE_LEN = 2
+MAX_MANDATE_LEN = 128
+MIN_PROVIDER_EVENT_LEN = 2
+MAX_PROVIDER_EVENT_LEN = 128
 CE_SPECVERSION = "1.0"
 CE_SOURCE = "/daily-ev-news-agent/den-mail-dispatcher"
 CE_TYPE_DISPATCHED = "den.newsletter.edition.dispatched.v1"
 CE_TYPE_BOUNCE = "den.newsletter.bounce.received.v1"
 TRACEPARENT_RE = re.compile(r"^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$")
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+def assert_no_crlf(value: str, field_name: str) -> None:
+    if "\r" in value or "\n" in value or "\x00" in value:
+        raise ValidationDomainError(
+            f"{field_name} must not contain CR, LF, or null bytes.",
+            code="header_crlf_forbidden",
+        )
+
+
+def validate_idempotency_key_value(key: str) -> str:
+    cleaned = key.strip()
+    assert_no_crlf(cleaned, "Idempotency-Key")
+    if len(cleaned) < IDEMPOTENCY_KEY_MIN_LEN or len(cleaned) > IDEMPOTENCY_KEY_MAX_LEN:
+        raise ValidationDomainError(
+            f"Idempotency-Key must be between {IDEMPOTENCY_KEY_MIN_LEN} and {IDEMPOTENCY_KEY_MAX_LEN} characters.",
+            code="idempotency_key_invalid",
+        )
+    return cleaned
+
+
+def mask_email(email: str) -> str:
+    cleaned = email.strip().lower()
+    local, sep, domain = cleaned.partition("@")
+    if not sep or not local:
+        return "***"
+    prefix = local[:2] if len(local) > 2 else local[:1]
+    return f"{prefix}***@{domain}"
 
 
 class BounceEventType(StrEnum):
@@ -139,31 +176,49 @@ class SendBatchCommand:
         return domain
 
     def validate(self) -> None:
+        assert_no_crlf(self.sender, "from")
         if not EMAIL_RE.match(self.sender.strip()):
             raise ValidationDomainError("Valid 'from' email address is required.", code="invalid_sender")
         if not self.recipients:
             raise ValidationDomainError("At least one recipient email is required.", code="recipients_required")
+        if len(self.recipients) > MAX_RECIPIENTS:
+            raise ValidationDomainError(
+                f"Recipients count exceeds maximum {MAX_RECIPIENTS}.",
+                code="recipients_limit_exceeded",
+            )
         for addr in self.recipients:
+            assert_no_crlf(addr, "recipients[]")
             if not EMAIL_RE.match(addr.strip()):
                 raise ValidationDomainError(f"Invalid recipient email: {addr}", code="invalid_recipient")
-        if len(self.subject.strip()) < 3:
-            raise ValidationDomainError("Email subject must be at least 3 characters.")
+        assert_no_crlf(self.subject, "subject")
+        subject_len = len(self.subject.strip())
+        if subject_len < MIN_SUBJECT_LEN or subject_len > MAX_SUBJECT_LEN:
+            raise ValidationDomainError(
+                f"Email subject must be between {MIN_SUBJECT_LEN} and {MAX_SUBJECT_LEN} characters.",
+                code="invalid_subject",
+            )
         if not self.markdown.strip() or not self.text.strip():
             raise ValidationDomainError("Both markdown and plain text email bodies are required.")
+        assert_no_crlf(self.list_unsubscribe, "List-Unsubscribe")
         if not self.list_unsubscribe.strip():
             raise SemanticValidationDomainError(
                 "List-Unsubscribe header is mandatory (RFC 8058).",
                 code="LIST_UNSUBSCRIBE_REQUIRED",
             )
+        assert_no_crlf(self.list_unsubscribe_post, "List-Unsubscribe-Post")
         if self.list_unsubscribe_post.strip() != "List-Unsubscribe=One-Click":
             raise SemanticValidationDomainError(
                 "List-Unsubscribe-Post must equal 'List-Unsubscribe=One-Click' (RFC 8058).",
                 code="LIST_UNSUBSCRIBE_ONE_CLICK_REQUIRED",
             )
-        if len(self.mandate_id.strip()) < 2:
-            raise ValidationDomainError("mandateId is required.")
-        if len(self.idempotency_key.strip()) < 8:
-            raise ValidationDomainError("Idempotency-Key must be at least 8 characters.", code="idempotency_key_invalid")
+        assert_no_crlf(self.mandate_id, "mandateId")
+        mandate_len = len(self.mandate_id.strip())
+        if mandate_len < MIN_MANDATE_LEN or mandate_len > MAX_MANDATE_LEN:
+            raise ValidationDomainError(
+                f"mandateId must be between {MIN_MANDATE_LEN} and {MAX_MANDATE_LEN} characters.",
+                code="invalid_mandate_id",
+            )
+        validate_idempotency_key_value(self.idempotency_key)
 
 
 @dataclass(frozen=True)
@@ -177,18 +232,34 @@ class IngestBounceCommand:
     traceparent: str | None = None
 
     def resolve_email(self) -> str:
-        if len(self.idempotency_key.strip()) < 8:
-            raise ValidationDomainError("Idempotency-Key must be at least 8 characters.", code="idempotency_key_invalid")
-        if not self.provider_event_id.strip():
-            raise ValidationDomainError("providerEventId is required.")
+        validate_idempotency_key_value(self.idempotency_key)
+        assert_no_crlf(self.provider_event_id, "providerEventId")
+        peid_len = len(self.provider_event_id.strip())
+        if peid_len < MIN_PROVIDER_EVENT_LEN or peid_len > MAX_PROVIDER_EVENT_LEN:
+            raise ValidationDomainError(
+                f"providerEventId must be between {MIN_PROVIDER_EVENT_LEN} and {MAX_PROVIDER_EVENT_LEN} characters.",
+                code="invalid_provider_event_id",
+            )
+        if self.reason is not None:
+            assert_no_crlf(self.reason, "reason")
         if self.email and self.email.strip():
+            assert_no_crlf(self.email, "email")
             cleaned = self.email.strip().lower()
             if not EMAIL_RE.match(cleaned):
                 raise ValidationDomainError(f"Invalid email address: {self.email}")
             return cleaned
         if self.verp_address and self.verp_address.strip():
+            assert_no_crlf(self.verp_address, "verpAddress")
             return decode_verp_recipient(self.verp_address)
         raise ValidationDomainError("Either email or verpAddress is required.")
+
+
+@dataclass(frozen=True)
+class SuppressionEntry:
+    email_hash: str
+    masked_email: str
+    reason: str
+    suppressed_at: str
 
 
 @dataclass(frozen=True)

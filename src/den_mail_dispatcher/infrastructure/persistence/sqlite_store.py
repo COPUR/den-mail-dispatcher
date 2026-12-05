@@ -13,6 +13,9 @@ from ...domain import (
     FailedDispatchRecord,
     IdempotencyRecord,
     OutboxEvent,
+    SuppressionEntry,
+    mask_email,
+    sha256_hex,
 )
 
 
@@ -27,7 +30,19 @@ class SqliteDispatchUnitOfWork:
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema()
+
+    def is_healthy(self) -> bool:
+        try:
+            with self._lock:
+                self._conn.execute("SELECT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -133,16 +148,33 @@ class SqliteDispatchUnitOfWork:
     def filter_suppressed(self, emails: tuple[str, ...]) -> tuple[tuple[str, ...], int]:
         if not emails:
             return ((), 0)
+        normalized = list(dict.fromkeys(e.strip().lower() for e in emails))
+        suppressed: set[str] = set()
+        chunk_size = 500
         with self._lock:
-            rows = self._conn.execute("SELECT email FROM suppressions").fetchall()
-        suppressed = {row["email"] for row in rows}
+            for idx in range(0, len(normalized), chunk_size):
+                chunk = normalized[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT email FROM suppressions WHERE email IN ({placeholders})",  # noqa: S608
+                    tuple(chunk),
+                ).fetchall()
+                suppressed.update(row["email"] for row in rows)
         deliverable = tuple(e for e in emails if e not in suppressed)
         return deliverable, len(emails) - len(deliverable)
 
-    def list_suppressions(self) -> list[dict[str, str]]:
+    def list_suppressions(self) -> list[SuppressionEntry]:
         with self._lock:
             rows = self._conn.execute("SELECT email, reason, suppressed_at FROM suppressions ORDER BY suppressed_at DESC").fetchall()
-        return [{"email": r["email"], "reason": r["reason"], "suppressedAt": r["suppressed_at"]} for r in rows]
+        return [
+            SuppressionEntry(
+                email_hash=sha256_hex(r["email"]),
+                masked_email=mask_email(r["email"]),
+                reason=r["reason"],
+                suppressed_at=r["suppressed_at"],
+            )
+            for r in rows
+        ]
 
     def get_warmup_used(self, day_utc: str) -> int:
         with self._lock:
@@ -213,6 +245,34 @@ class SqliteDispatchUnitOfWork:
                     (bounce.email, reason or bounce.event_type.value, bounce.received_at.isoformat()),
                 )
             self._save_idem_and_outbox(idempotency_record, outbox_event)
+
+    def update_bounce_webhook_status(
+        self,
+        *,
+        ce_id: str,
+        outbox_payload: dict[str, object],
+        idempotency_record: IdempotencyRecord,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE outbox_events SET payload_json = ? WHERE ce_id = ?",
+                (json.dumps(outbox_payload, sort_keys=True), ce_id),
+            )
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO idempotency_receipts (
+                    scope, key, request_hash, response_json, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    idempotency_record.scope,
+                    idempotency_record.key,
+                    idempotency_record.request_hash,
+                    idempotency_record.response_json,
+                    idempotency_record.created_at.isoformat(),
+                    idempotency_record.expires_at.isoformat(),
+                ),
+            )
 
     def _save_idem_and_outbox(self, idem: IdempotencyRecord, event: OutboxEvent) -> None:
         self._conn.execute(

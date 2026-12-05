@@ -3,6 +3,9 @@ jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 info:
   title: DEN Mail Dispatcher API
   version: 1.0.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
   summary: Self-hosted OSS Newsletter SMTP/MTA, DNS Readiness (SPF/DKIM/DMARC/PTR), Warmup Queue & VERP Bounce Engine for DEN (NEWS-10 / DEC-8).
   description: >
     Contract-first OpenAPI 3.1 specification (Draft 2020-12, type arrays without nullable keywords).
@@ -13,16 +16,21 @@ servers:
     description: Local OSS den-mail-dispatcher MTA API
 tags:
   - name: Health
+    description: Liveness and SQLite database readiness probe
   - name: DnsReadiness
+    description: Live SPF, DKIM, DMARC, and PTR domain readiness verification
   - name: Dispatch
+    description: Newsletter batch dispatch and status lookup
   - name: Bounces
+    description: VERP/webhook bounce ingestion and masked suppression list
   - name: Outbox
+    description: CloudEvents v1.0 transactional outbox feed
 components:
   securitySchemes:
     BearerDpopOrInternalAdmin:
       type: http
       scheme: bearer
-      description: Bearer internal operator/service token with mail:dispatch or mail:read scope.
+      description: Bearer internal operator/service token bound to server-side scope registry (mail:dispatch, mail:read, mail:bounce).
   parameters:
     IdempotencyKeyHeader:
       name: Idempotency-Key
@@ -39,6 +47,13 @@ components:
       schema:
         type: string
         pattern: "^00-(?!0{32})[0-9a-f]{32}-(?!0{16})[0-9a-f]{16}-[0-9a-f]{2}$"
+    WebhookSignatureHeader:
+      name: X-DEN-Webhook-Signature
+      in: header
+      required: true
+      schema:
+        type: string
+        pattern: "^sha256=[0-9a-f]{64}$"
     BatchIdParam:
       name: batchId
       in: path
@@ -48,6 +63,20 @@ components:
         minLength: 6
         maxLength: 128
   schemas:
+    HealthView:
+      type: object
+      additionalProperties: false
+      required: [status, liveSmtpEnabled, dryRunDefault, dbReady]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        liveSmtpEnabled:
+          type: boolean
+        dryRunDefault:
+          type: boolean
+        dbReady:
+          type: boolean
     AttributionItem:
       type: object
       additionalProperties: false
@@ -198,6 +227,21 @@ components:
           format: date-time
         idempotentReplay:
           type: boolean
+    SuppressionItemView:
+      type: object
+      additionalProperties: false
+      required: [emailHash, maskedEmail, reason, suppressedAt]
+      properties:
+        emailHash:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+        maskedEmail:
+          type: string
+        reason:
+          type: string
+        suppressedAt:
+          type: string
+          format: date-time
     DnsReadinessView:
       type: object
       additionalProperties: false
@@ -236,6 +280,7 @@ components:
           type: string
         ce_time:
           type: string
+          format: date-time
         traceparent:
           type: string
         mandateid:
@@ -265,6 +310,7 @@ paths:
     get:
       tags: [Health]
       operationId: getHealth
+      summary: Service and SQLite database readiness probe.
       security: []
       responses:
         "200":
@@ -272,20 +318,18 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                additionalProperties: false
-                required: [status, liveSmtpEnabled, dryRunDefault]
-                properties:
-                  status:
-                    type: string
-                  liveSmtpEnabled:
-                    type: boolean
-                  dryRunDefault:
-                    type: boolean
+                $ref: "#/components/schemas/HealthView"
+        "503":
+          description: Database readiness check failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthView"
   /api/v1/dns/readiness:
     get:
       tags: [DnsReadiness]
       operationId: checkDnsReadiness
+      summary: Verify live SPF, DKIM, DMARC, and PTR DNS records for a sender domain.
       parameters:
         - name: domain
           in: query
@@ -302,7 +346,13 @@ paths:
         "401":
           description: Missing or invalid bearer token
           content:
-            application/json:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Insufficient token scope
+          content:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
   /api/v1/send:
@@ -333,42 +383,49 @@ paths:
               schema:
                 $ref: "#/components/schemas/BatchDispatchView"
         "400":
-          description: Invalid payload or missing Idempotency-Key
+          description: Invalid payload or missing/malformed Idempotency-Key
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "401":
           description: Missing or invalid bearer token
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "403":
-          description: SMTP_LIVE_SEND_DISABLED or insufficient scope
+          description: SMTP_LIVE_SEND_DISABLED, DKIM_KEY_UNCONFIGURED, or insufficient scope
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Idempotency-Key conflict
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
         "422":
           description: DNS readiness failed (SPF/DKIM/DMARC/PTR), missing List-Unsubscribe-Post One-Click, or warmup quota exceeded
           content:
-            application/json:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "502":
+          description: Downstream SMTP transport error
+          content:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
   /api/v1/bounces:
     post:
       tags: [Bounces]
       operationId: ingestBounce
-      summary: Ingest VERP or webhook bounce/complaint, suppress recipient, and push signed webhook to daily-ev-news-agent.
+      summary: Ingest VERP or signed webhook bounce/complaint, suppress recipient, and push signed webhook to daily-ev-news-agent.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKeyHeader"
+        - $ref: "#/components/parameters/WebhookSignatureHeader"
         - $ref: "#/components/parameters/TraceparentHeader"
       requestBody:
         required: true
@@ -389,16 +446,41 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BounceIngestView"
+        "400":
+          description: Invalid payload, VERP address, or missing/malformed Idempotency-Key
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "401":
+          description: Missing/invalid bearer token or invalid X-DEN-Webhook-Signature HMAC
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Insufficient token scope
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "409":
           description: Idempotency-Key conflict
           content:
-            application/json:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "422":
+          description: Semantic validation error
+          content:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
   /api/v1/batches/{batchId}:
     get:
       tags: [Dispatch]
       operationId: getBatch
+      summary: Retrieve dispatch status for a batch ID.
       parameters:
         - $ref: "#/components/parameters/BatchIdParam"
       responses:
@@ -408,30 +490,55 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/BatchDispatchView"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Insufficient token scope
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
         "404":
           description: Batch not found
           content:
-            application/json:
+            application/problem+json:
               schema:
                 $ref: "#/components/schemas/ProblemDetails"
   /api/v1/suppressions:
     get:
       tags: [Bounces]
       operationId: listSuppressions
+      summary: List suppressed recipients with SHA-256 hash and masked local-part.
       responses:
         "200":
-          description: Suppressed email addresses (hashed/masked or operational summary)
+          description: Suppressed email addresses (SHA-256 hash + masked local-part; zero plaintext PII)
           content:
             application/json:
               schema:
                 type: array
                 items:
-                  type: object
-                  additionalProperties: true
+                  $ref: "#/components/schemas/SuppressionItemView"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Insufficient token scope
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
   /api/v1/outbox/events:
     get:
       tags: [Outbox]
       operationId: listOutboxEvents
+      summary: List CloudEvents v1.0 transactional outbox records.
       responses:
         "200":
           description: CloudEvents v1.0 outbox events
@@ -441,3 +548,15 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/OutboxEventView"
+        "401":
+          description: Missing or invalid bearer token
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "403":
+          description: Insufficient token scope
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"

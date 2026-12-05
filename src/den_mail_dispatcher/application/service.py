@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
 import hashlib
 import json
+import threading
+from typing import Iterator
 import uuid
 
 from ..domain import (
@@ -19,6 +22,7 @@ from ..domain import (
     BounceIngestResult,
     ChannelDisabledDomainError,
     ConflictDomainError,
+    DeliveryTransportDomainError,
     DnsReadinessStatus,
     FailedDispatchRecord,
     IdempotencyRecord,
@@ -27,6 +31,7 @@ from ..domain import (
     OutboxEvent,
     SemanticValidationDomainError,
     SendBatchCommand,
+    SuppressionEntry,
     WarmupPolicy,
     build_verp_return_path,
     ensure_valid_traceparent,
@@ -117,10 +122,26 @@ class MailDispatchService:
         self._warmup = warmup_policy or WarmupPolicy()
         self._live_smtp_enabled = live_smtp_enabled
         self._bounce_domain = bounce_domain
+        self._idem_guard = threading.Lock()
+        self._idem_locks: dict[str, threading.Lock] = {}
 
     @property
     def live_smtp_enabled(self) -> bool:
         return self._live_smtp_enabled
+
+    def is_healthy(self) -> bool:
+        return self._uow.is_healthy()
+
+    @contextmanager
+    def _in_flight_lock(self, scope: str, key: str) -> Iterator[None]:
+        token = f"{scope}:{key.strip()}"
+        with self._idem_guard:
+            lock = self._idem_locks.setdefault(token, threading.Lock())
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
     def check_readiness(self, domain: str) -> DnsReadinessStatus:
         return self._dns.verify_domain(domain.strip().lower())
@@ -141,138 +162,189 @@ class MailDispatchService:
                 "dry_run": cmd.dry_run,
             }
         )
-        cached = self._check_idempotency("send_batch", cmd.idempotency_key, request_hash)
-        if cached is not None:
-            return _batch_from_json(cached, replay=True)
+        with self._in_flight_lock("send_batch", cmd.idempotency_key):
+            cached = self._check_idempotency("send_batch", cmd.idempotency_key, request_hash)
+            if cached is not None:
+                return _batch_from_json(cached, replay=True)
 
-        now = self._clock.now()
-        day_utc = now.date().isoformat()
-        traceparent = ensure_valid_traceparent(cmd.traceparent)
-        batch_id = f"mta_{uuid.uuid4().hex[:12]}"
+            now = self._clock.now()
+            day_utc = now.date().isoformat()
+            traceparent = ensure_valid_traceparent(cmd.traceparent)
+            batch_id = f"mta_{uuid.uuid4().hex[:12]}"
 
-        deliverable, skipped_suppressed = self._uow.filter_suppressed(
-            tuple(r.strip().lower() for r in cmd.recipients)
-        )
-        verp_sample = (
-            build_verp_return_path(batch_id, deliverable[0], self._bounce_domain)
-            if deliverable
-            else build_verp_return_path(batch_id, cmd.recipients[0], self._bounce_domain)
-        )
-        used_today = self._uow.get_warmup_used(day_utc)
+            deliverable, skipped_suppressed = self._uow.filter_suppressed(
+                tuple(r.strip().lower() for r in cmd.recipients)
+            )
+            verp_sample = (
+                build_verp_return_path(batch_id, deliverable[0], self._bounce_domain)
+                if deliverable
+                else build_verp_return_path(batch_id, cmd.recipients[0], self._bounce_domain)
+            )
+            used_today = self._uow.get_warmup_used(day_utc)
 
-        if not cmd.dry_run:
-            if not self._live_smtp_enabled:
-                self._record_failure(
-                    idempotency_key=cmd.idempotency_key,
-                    sender_domain=cmd.sender_domain,
-                    error_code="SMTP_LIVE_SEND_DISABLED",
-                    error_detail="Live SMTP dispatch disabled until Ali enables LIVE_SMTP_DISPATCH_ENABLED=true.",
-                    mandate_id=cmd.mandate_id,
-                    now=now,
-                )
-                raise ChannelDisabledDomainError(
-                    "Live SMTP dispatch is disabled until LIVE_SMTP_DISPATCH_ENABLED=true."
-                )
+            if not cmd.dry_run:
+                if not self._live_smtp_enabled:
+                    self._record_failure(
+                        idempotency_key=cmd.idempotency_key,
+                        sender_domain=cmd.sender_domain,
+                        error_code="SMTP_LIVE_SEND_DISABLED",
+                        error_detail="Live SMTP dispatch disabled until Ali enables LIVE_SMTP_DISPATCH_ENABLED=true.",
+                        mandate_id=cmd.mandate_id,
+                        now=now,
+                    )
+                    raise ChannelDisabledDomainError(
+                        "Live SMTP dispatch is disabled until LIVE_SMTP_DISPATCH_ENABLED=true."
+                    )
 
-            readiness = self._dns.verify_domain(cmd.sender_domain)
-            if not readiness.ready:
-                detail = f"Domain '{cmd.sender_domain}' failed DNS readiness: missing {', '.join(readiness.missing_records)}."
-                self._record_failure(
-                    idempotency_key=cmd.idempotency_key,
-                    sender_domain=cmd.sender_domain,
-                    error_code="DNS_READINESS_FAILED",
-                    error_detail=detail,
-                    mandate_id=cmd.mandate_id,
-                    now=now,
-                )
-                raise SemanticValidationDomainError(detail, code="DNS_READINESS_FAILED")
+                if not deliverable:
+                    remaining = max(0, self._warmup.daily_limit - used_today)
+                    delivered_count = 0
+                    dkim_signed = False
+                    sent_delta = 0
+                else:
+                    readiness = self._dns.verify_domain(cmd.sender_domain)
+                    if not readiness.ready:
+                        detail = (
+                            f"Domain '{cmd.sender_domain}' failed DNS readiness: "
+                            f"missing {', '.join(readiness.missing_records)}."
+                        )
+                        self._record_failure(
+                            idempotency_key=cmd.idempotency_key,
+                            sender_domain=cmd.sender_domain,
+                            error_code="DNS_READINESS_FAILED",
+                            error_detail=detail,
+                            mandate_id=cmd.mandate_id,
+                            now=now,
+                        )
+                        raise SemanticValidationDomainError(detail, code="DNS_READINESS_FAILED")
 
-            remaining = self._warmup.check_quota(used_today=used_today, requested_count=len(deliverable))
-            dkim_sig = self._dkim.sign_headers(
+                    try:
+                        remaining = self._warmup.check_quota(
+                            used_today=used_today,
+                            requested_count=len(deliverable),
+                        )
+                    except SemanticValidationDomainError as exc:
+                        self._record_failure(
+                            idempotency_key=cmd.idempotency_key,
+                            sender_domain=cmd.sender_domain,
+                            error_code=exc.code,
+                            error_detail=exc.message,
+                            mandate_id=cmd.mandate_id,
+                            now=now,
+                        )
+                        raise
+
+                    if not self._dkim.is_configured():
+                        detail = "DKIM RSA private key is not configured for live SMTP signing."
+                        self._record_failure(
+                            idempotency_key=cmd.idempotency_key,
+                            sender_domain=cmd.sender_domain,
+                            error_code="DKIM_KEY_UNCONFIGURED",
+                            error_detail=detail,
+                            mandate_id=cmd.mandate_id,
+                            now=now,
+                        )
+                        raise ChannelDisabledDomainError(detail, code="DKIM_KEY_UNCONFIGURED")
+
+                    dkim_sig = self._dkim.sign_headers(
+                        sender_domain=cmd.sender_domain,
+                        subject=cmd.subject,
+                        body_hash=sha256_hex(cmd.text),
+                    )
+                    try:
+                        delivered_count = self._smtp.send_batch(
+                            verp_return_path=verp_sample,
+                            sender=cmd.sender,
+                            recipients=deliverable,
+                            subject=cmd.subject,
+                            markdown=cmd.markdown,
+                            text=cmd.text,
+                            list_unsubscribe=cmd.list_unsubscribe,
+                            list_unsubscribe_post=cmd.list_unsubscribe_post,
+                            dkim_signature=dkim_sig,
+                            min_interval_seconds=self._warmup.min_interval_seconds,
+                            dkim_signer=self._dkim,
+                        )
+                    except Exception as exc:
+                        partial_sent = int(getattr(exc, "sent_count", 0))
+                        self._record_failure(
+                            idempotency_key=cmd.idempotency_key,
+                            sender_domain=cmd.sender_domain,
+                            error_code="SMTP_DELIVERY_FAILED",
+                            error_detail=(
+                                f"SMTP transport failed after {partial_sent} of "
+                                f"{len(deliverable)} recipient(s)."
+                            ),
+                            mandate_id=cmd.mandate_id,
+                            now=now,
+                        )
+                        raise DeliveryTransportDomainError(
+                            f"SMTP transport failed after {partial_sent} of {len(deliverable)} recipient(s)."
+                        ) from exc
+                    dkim_signed = delivered_count > 0
+                    sent_delta = delivered_count
+            else:
+                remaining = max(0, self._warmup.daily_limit - used_today)
+                delivered_count = 0
+                dkim_signed = False
+                sent_delta = 0
+
+            result = BatchDispatchResult(
+                batch_id=batch_id,
+                sender=cmd.sender.strip().lower(),
                 sender_domain=cmd.sender_domain,
                 subject=cmd.subject,
-                body_hash=sha256_hex(cmd.text),
+                recipient_count=len(deliverable),
+                delivered_count=delivered_count,
+                suppressed_skipped_count=skipped_suppressed,
+                dry_run=cmd.dry_run,
+                live_smtp_enabled=self._live_smtp_enabled,
+                dkim_signed=dkim_signed,
+                verp_return_path=verp_sample,
+                warmup_remaining_today=remaining,
+                mandate_id=cmd.mandate_id,
+                created_at=now,
+                idempotent_replay=False,
             )
-            delivered_count = (
-                self._smtp.send_batch(
-                    verp_return_path=verp_sample,
-                    sender=cmd.sender,
-                    recipients=deliverable,
-                    subject=cmd.subject,
-                    markdown=cmd.markdown,
-                    text=cmd.text,
-                    list_unsubscribe=cmd.list_unsubscribe,
-                    list_unsubscribe_post=cmd.list_unsubscribe_post,
-                    dkim_signature=dkim_sig,
-                    min_interval_seconds=self._warmup.min_interval_seconds,
-                )
-                if deliverable
-                else 0
+            outbox = OutboxEvent(
+                ce_id=f"evt_{uuid.uuid4().hex[:16]}",
+                ce_type=CE_TYPE_DISPATCHED,
+                ce_specversion=CE_SPECVERSION,
+                ce_source=CE_SOURCE,
+                ce_time=now.isoformat(),
+                traceparent=traceparent,
+                mandateid=cmd.mandate_id,
+                payload={
+                    "batchId": result.batch_id,
+                    "senderDomain": result.sender_domain,
+                    "subject": result.subject,
+                    "recipientCount": result.recipient_count,
+                    "deliveredCount": result.delivered_count,
+                    "suppressedSkippedCount": result.suppressed_skipped_count,
+                    "dryRun": result.dry_run,
+                    "liveSmtpEnabled": result.live_smtp_enabled,
+                    "dkimSigned": result.dkim_signed,
+                    "listUnsubscribeOneClick": True,
+                    "mandateId": result.mandate_id,
+                    "dispatchedAt": result.created_at.isoformat(),
+                },
             )
-            dkim_signed = True
-            sent_delta = delivered_count
-        else:
-            remaining = max(0, self._warmup.daily_limit - used_today)
-            delivered_count = 0
-            dkim_signed = False
-            sent_delta = 0
-
-        result = BatchDispatchResult(
-            batch_id=batch_id,
-            sender=cmd.sender.strip().lower(),
-            sender_domain=cmd.sender_domain,
-            subject=cmd.subject,
-            recipient_count=len(deliverable),
-            delivered_count=delivered_count,
-            suppressed_skipped_count=skipped_suppressed,
-            dry_run=cmd.dry_run,
-            live_smtp_enabled=self._live_smtp_enabled,
-            dkim_signed=dkim_signed,
-            verp_return_path=verp_sample,
-            warmup_remaining_today=remaining,
-            mandate_id=cmd.mandate_id,
-            created_at=now,
-            idempotent_replay=False,
-        )
-        outbox = OutboxEvent(
-            ce_id=f"evt_{uuid.uuid4().hex[:16]}",
-            ce_type=CE_TYPE_DISPATCHED,
-            ce_specversion=CE_SPECVERSION,
-            ce_source=CE_SOURCE,
-            ce_time=now.isoformat(),
-            traceparent=traceparent,
-            mandateid=cmd.mandate_id,
-            payload={
-                "batchId": result.batch_id,
-                "senderDomain": result.sender_domain,
-                "subject": result.subject,
-                "recipientCount": result.recipient_count,
-                "deliveredCount": result.delivered_count,
-                "suppressedSkippedCount": result.suppressed_skipped_count,
-                "dryRun": result.dry_run,
-                "liveSmtpEnabled": result.live_smtp_enabled,
-                "dkimSigned": result.dkim_signed,
-                "listUnsubscribeOneClick": True,
-                "mandateId": result.mandate_id,
-                "dispatchedAt": result.created_at.isoformat(),
-            },
-        )
-        idem = IdempotencyRecord(
-            scope="send_batch",
-            key=cmd.idempotency_key.strip(),
-            request_hash=request_hash,
-            response_json=_batch_to_json(result),
-            created_at=now,
-            expires_at=now + timedelta(hours=IDEMPOTENCY_TTL_HOURS),
-        )
-        self._uow.commit_dispatch(
-            batch=result,
-            outbox_event=outbox,
-            idempotency_record=idem,
-            day_utc=day_utc,
-            sent_delta=sent_delta,
-        )
-        return result
+            idem = IdempotencyRecord(
+                scope="send_batch",
+                key=cmd.idempotency_key.strip(),
+                request_hash=request_hash,
+                response_json=_batch_to_json(result),
+                created_at=now,
+                expires_at=now + timedelta(hours=IDEMPOTENCY_TTL_HOURS),
+            )
+            self._uow.commit_dispatch(
+                batch=result,
+                outbox_event=outbox,
+                idempotency_record=idem,
+                day_utc=day_utc,
+                sent_delta=sent_delta,
+            )
+            return result
 
     def ingest_bounce(self, cmd: IngestBounceCommand) -> BounceIngestResult:
         email = cmd.resolve_email()
@@ -284,64 +356,94 @@ class MailDispatchService:
                 "reason": cmd.reason,
             }
         )
-        cached = self._check_idempotency("ingest_bounce", cmd.idempotency_key, request_hash)
-        if cached is not None:
-            return _bounce_from_json(cached, replay=True)
+        with self._in_flight_lock("ingest_bounce", cmd.idempotency_key):
+            cached = self._check_idempotency("ingest_bounce", cmd.idempotency_key, request_hash)
+            if cached is not None:
+                return _bounce_from_json(cached, replay=True)
 
-        now = self._clock.now()
-        traceparent = ensure_valid_traceparent(cmd.traceparent)
-        bounce_id = f"bnc_{uuid.uuid4().hex[:12]}"
-        should_suppress = cmd.event_type in (BounceEventType.HARD_BOUNCE, BounceEventType.COMPLAINT)
-        webhook_ok = self._webhook.notify_bounce(
-            event_type=cmd.event_type,
-            email=email,
-            provider_event_id=cmd.provider_event_id,
-            reason=cmd.reason,
-            traceparent=traceparent,
-        )
-        result = BounceIngestResult(
-            bounce_id=bounce_id,
-            event_type=cmd.event_type,
-            email=email,
-            suppressed=should_suppress,
-            webhook_dispatched=webhook_ok,
-            received_at=now,
-            idempotent_replay=False,
-        )
-        outbox = OutboxEvent(
-            ce_id=f"evt_{uuid.uuid4().hex[:16]}",
-            ce_type=CE_TYPE_BOUNCE,
-            ce_specversion=CE_SPECVERSION,
-            ce_source=CE_SOURCE,
-            ce_time=now.isoformat(),
-            traceparent=traceparent,
-            mandateid="bounce-processor",
-            payload={
-                "bounceId": result.bounce_id,
-                "eventType": result.event_type.value,
+            now = self._clock.now()
+            traceparent = ensure_valid_traceparent(cmd.traceparent)
+            bounce_id = f"bnc_{uuid.uuid4().hex[:12]}"
+            should_suppress = cmd.event_type in (BounceEventType.HARD_BOUNCE, BounceEventType.COMPLAINT)
+            ce_id = f"evt_{uuid.uuid4().hex[:16]}"
+            initial_result = BounceIngestResult(
+                bounce_id=bounce_id,
+                event_type=cmd.event_type,
+                email=email,
+                suppressed=should_suppress,
+                webhook_dispatched=False,
+                received_at=now,
+                idempotent_replay=False,
+            )
+            payload_dict: dict[str, object] = {
+                "bounceId": initial_result.bounce_id,
+                "eventType": initial_result.event_type.value,
                 "emailHash": sha256_hex(email),
-                "suppressed": result.suppressed,
+                "suppressed": initial_result.suppressed,
                 "providerEventId": cmd.provider_event_id,
-                "webhookDispatched": result.webhook_dispatched,
-                "receivedAt": result.received_at.isoformat(),
-            },
-        )
-        idem = IdempotencyRecord(
-            scope="ingest_bounce",
-            key=cmd.idempotency_key.strip(),
-            request_hash=request_hash,
-            response_json=_bounce_to_json(result),
-            created_at=now,
-            expires_at=now + timedelta(hours=IDEMPOTENCY_TTL_HOURS),
-        )
-        self._uow.commit_bounce(
-            bounce=result,
-            suppress_email=should_suppress,
-            reason=cmd.reason or cmd.event_type.value,
-            outbox_event=outbox,
-            idempotency_record=idem,
-        )
-        return result
+                "webhookDispatched": False,
+                "receivedAt": initial_result.received_at.isoformat(),
+            }
+            outbox = OutboxEvent(
+                ce_id=ce_id,
+                ce_type=CE_TYPE_BOUNCE,
+                ce_specversion=CE_SPECVERSION,
+                ce_source=CE_SOURCE,
+                ce_time=now.isoformat(),
+                traceparent=traceparent,
+                mandateid="bounce-processor",
+                payload=payload_dict,
+            )
+            idem = IdempotencyRecord(
+                scope="ingest_bounce",
+                key=cmd.idempotency_key.strip(),
+                request_hash=request_hash,
+                response_json=_bounce_to_json(initial_result),
+                created_at=now,
+                expires_at=now + timedelta(hours=IDEMPOTENCY_TTL_HOURS),
+            )
+            self._uow.commit_bounce(
+                bounce=initial_result,
+                suppress_email=should_suppress,
+                reason=cmd.reason or cmd.event_type.value,
+                outbox_event=outbox,
+                idempotency_record=idem,
+            )
+
+            webhook_ok = self._webhook.notify_bounce(
+                event_type=cmd.event_type,
+                email=email,
+                provider_event_id=cmd.provider_event_id,
+                reason=cmd.reason,
+                traceparent=traceparent,
+            )
+            if not webhook_ok:
+                return initial_result
+
+            updated_result = BounceIngestResult(
+                bounce_id=bounce_id,
+                event_type=cmd.event_type,
+                email=email,
+                suppressed=should_suppress,
+                webhook_dispatched=True,
+                received_at=now,
+                idempotent_replay=False,
+            )
+            updated_payload = {**payload_dict, "webhookDispatched": True}
+            updated_idem = IdempotencyRecord(
+                scope="ingest_bounce",
+                key=cmd.idempotency_key.strip(),
+                request_hash=request_hash,
+                response_json=_bounce_to_json(updated_result),
+                created_at=now,
+                expires_at=now + timedelta(hours=IDEMPOTENCY_TTL_HOURS),
+            )
+            self._uow.update_bounce_webhook_status(
+                ce_id=ce_id,
+                outbox_payload=updated_payload,
+                idempotency_record=updated_idem,
+            )
+            return updated_result
 
     def get_batch(self, batch_id: str) -> BatchDispatchResult:
         batch = self._uow.get_batch(batch_id)
@@ -349,7 +451,7 @@ class MailDispatchService:
             raise NotFoundDomainError(f"Batch not found: {batch_id}")
         return batch
 
-    def list_suppressions(self) -> list[dict[str, str]]:
+    def list_suppressions(self) -> list[SuppressionEntry]:
         return self._uow.list_suppressions()
 
     def list_failed_dispatches(self) -> list[FailedDispatchRecord]:

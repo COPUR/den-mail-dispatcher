@@ -37,3 +37,8 @@ class ConflictDomainError(MailDomainError):
 class SemanticValidationDomainError(MailDomainError):
     def __init__(self, message: str, code: str = "unprocessable_entity") -> None:
         super().__init__(message, status_code=422, code=code)
+
+
+class DeliveryTransportDomainError(MailDomainError):
+    def __init__(self, message: str, code: str = "SMTP_DELIVERY_FAILED") -> None:
+        super().__init__(message, status_code=502, code=code)
