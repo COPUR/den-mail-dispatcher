@@ -11,7 +11,7 @@ permissions:
 jobs:
   verify:
     name: Lint, Contracts, Pytest (>85%) & Gitleaks
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, copur-free]
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -27,14 +27,16 @@ jobs:
         uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
 
       - name: Sync pinned lockfile dependencies
-        run: uv sync --frozen --extra dev
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev
 
       - name: Ruff lint
-        run: uv run ruff check src tests
+        run: uv run --frozen ruff check src tests
 
       - name: Verify zero framework imports in domain
         run: |
-          uv run python - <<'PY'
+          uv run --frozen python - <<'PY'
           import ast, pathlib, sys
           forbidden = ("fastapi", "pydantic", "uvicorn", "dns", "httpx", "sqlite3", "smtplib")
           for path in pathlib.Path("src/den_mail_dispatcher/domain").rglob("*.py"):
@@ -53,7 +55,7 @@ jobs:
           PY
 
       - name: Run pytest suite with >85% coverage gate
-        run: uv run pytest -v
+        run: uv run --frozen pytest -v
 
       - name: Gitleaks secret scan (git + working tree)
         run: |
