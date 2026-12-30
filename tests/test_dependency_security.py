@@ -41,5 +41,7 @@ def test_pyproject_uses_exact_pins_and_free_self_hosted_ci() -> None:
         assert "==" in str(spec), f"Dependency must use exact == pin: {spec}"
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "ubuntu-latest" not in ci_yml
+    assert "github.event.repository.private" in ci_yml
     assert "copur-free" in ci_yml
+    assert "ubuntu-latest" in ci_yml
+    assert "runs-on: [self-hosted, linux, copur-free]" not in ci_yml
